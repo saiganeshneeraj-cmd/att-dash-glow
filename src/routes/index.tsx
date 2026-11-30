@@ -9,6 +9,8 @@ import { loadCached, saveCached } from "@/lib/local-store";
 import { usePerfTracker, usePerfOverlay } from "@/lib/perf";
 import { BulkGrid, type BulkStatus } from "@/components/BulkGrid";
 import { BulkActionBar } from "@/components/BulkActionBar";
+import { BaselineDialog } from "@/components/BaselineDialog";
+import { emptyBaseline, mergeCounts, normalizeBaseline, type AttendanceCounts } from "@/lib/attendance-baseline";
 import {
   createAttendanceRoom, createMassBunkPoll, deleteAttendanceRoom, getRoomSnapshot, joinAttendanceRoom,
   listMyRooms, sendSosBroadcast, syncRoomMemberStats, voteMassBunkPoll,
@@ -22,6 +24,16 @@ import { toast } from "sonner";
 import SoftAurora from "@/components/SoftAurora.jsx";
 
 export const Route = createFileRoute("/")({
+  head: () => ({
+    meta: [
+      { title: "AttendEdge — Smart Attendance Tracker" },
+      { name: "description", content: "Track daily attendance, set late-start baselines, forecast bunks, and stay above your 75% target." },
+      { property: "og:title", content: "AttendEdge — Smart Attendance Tracker" },
+      { property: "og:description", content: "Daily attendance logging, subject totals, recovery planning, and bunk forecasting for students." },
+      { property: "og:type", content: "website" },
+      { name: "twitter:card", content: "summary" },
+    ],
+  }),
   component: AttendancePage,
 });
 
@@ -40,6 +52,8 @@ type ClassState = Record<string, "attended" | "missed" | "cancelled">;
 interface QuickData { total: number; attended: number; }
 interface DetailedData {
   startDate: string;
+  logStartDate: string;
+  baseline: ReturnType<typeof emptyBaseline>;
   periods: string[];
   timetable: Timetable;
   states: ClassState;
@@ -47,7 +61,9 @@ interface DetailedData {
   presetId?: string;
 }
 interface SocialData { displayName: string; activeRoomId?: string; }
-interface AppState { mode: Mode; quick: QuickData; detailed: DetailedData; social: SocialData; }
+interface DailySnapshot { mode: Mode; quick: QuickData; detailed: DetailedData; social: SocialData; }
+interface DailyHistory { past: DailySnapshot[]; future: DailySnapshot[]; }
+interface AppState extends DailySnapshot { dailyHistory: DailyHistory; }
 
 type SafetyBadge = "Safe" | "On the Edge" | "In Danger";
 type RoomRow = { id: string; name: string; invite_code: string; owner_id: string; created_at: string };
@@ -96,6 +112,8 @@ const emptyTimetable = (nPeriods: number): Timetable => {
 
 const defaultDetailed = (): DetailedData => ({
   startDate: todayISO(),
+  logStartDate: todayISO(),
+  baseline: emptyBaseline(),
   periods: [...DEFAULT_PERIODS],
   timetable: emptyTimetable(DEFAULT_PERIODS.length),
   states: {},
@@ -109,6 +127,7 @@ const defaultState = (): AppState => ({
   quick: { total: 0, attended: 0 },
   detailed: defaultDetailed(),
   social: defaultSocial(),
+  dailyHistory: { past: [], future: [] },
 });
 
 function normalizeSocial(raw: any): SocialData {
@@ -128,6 +147,8 @@ function normalizeDetailed(raw: any): DetailedData {
   }
   return {
     startDate: d.startDate || todayISO(),
+    logStartDate: d.logStartDate || d.startDate || todayISO(),
+    baseline: normalizeBaseline(d.baseline),
     periods: d.periods?.length ? d.periods : [...DEFAULT_PERIODS],
     timetable: tt,
     states: d.states || {},
@@ -136,18 +157,36 @@ function normalizeDetailed(raw: any): DetailedData {
   };
 }
 
+function snapshotOf(state: AppState): DailySnapshot {
+  return { mode: state.mode, quick: state.quick, detailed: state.detailed, social: state.social };
+}
+
+function normalizeSnapshot(raw: any): DailySnapshot {
+  return {
+    mode: raw?.mode ?? "detailed",
+    quick: raw?.quick ?? { total: 0, attended: 0 },
+    detailed: normalizeDetailed(raw?.detailed),
+    social: normalizeSocial(raw?.social),
+  };
+}
+
+function normalizeHistory(raw: any): DailyHistory {
+  const normalizeStack = (stack: unknown) => Array.isArray(stack)
+    ? stack.slice(-25).map((entry) => normalizeSnapshot(entry))
+    : [];
+  return { past: normalizeStack(raw?.past), future: normalizeStack(raw?.future) };
+}
+
+function normalizeAppState(raw: any): AppState {
+  return { ...normalizeSnapshot(raw), dailyHistory: normalizeHistory(raw?.dailyHistory) };
+}
+
 function loadLocal(): AppState | null {
   if (typeof window === "undefined") return null;
   try {
     const raw = window.localStorage.getItem(LS_KEY);
     if (!raw) return null;
-    const s = JSON.parse(raw);
-    return {
-      mode: s.mode ?? "detailed",
-      quick: s.quick ?? { total: 0, attended: 0 },
-      detailed: normalizeDetailed(s.detailed),
-      social: normalizeSocial(s.social),
-    };
+    return normalizeAppState(JSON.parse(raw));
   } catch { return null; }
 }
 
@@ -177,9 +216,9 @@ export function applyPreset(state: AppState, preset: PresetTimetable): AppState 
   };
 }
 
-function computeDetailedTotals(detailed: DetailedData, untilISO = todayISO()) {
+function computeDailyTotals(detailed: DetailedData, untilISO = todayISO()) {
   const holidays = new Set(detailed.holidays);
-  const start = new Date(detailed.startDate + "T00:00:00");
+  const start = new Date((detailed.logStartDate || detailed.startDate) + "T00:00:00");
   const end = new Date(untilISO + "T00:00:00");
   if (isNaN(start.getTime()) || end < start) return { total: 0, attended: 0, missed: 0, cancelled: 0 };
   const slots = activeSlotsByDay(detailed.timetable);
@@ -206,15 +245,60 @@ function computeDetailedTotals(detailed: DetailedData, untilISO = todayISO()) {
   return { total, attended, missed, cancelled };
 }
 
+function computeDetailedTotals(detailed: DetailedData, untilISO = todayISO()) {
+  const daily = computeDailyTotals(detailed, untilISO);
+  const combined = mergeCounts(detailed.baseline.overall, { held: daily.total, attended: daily.attended });
+  return {
+    total: combined.held,
+    attended: combined.attended,
+    missed: daily.missed + detailed.baseline.overall.held - detailed.baseline.overall.attended,
+    cancelled: daily.cancelled,
+  };
+}
+
+function computeSubjectTotals(detailed: DetailedData) {
+  const holidays = new Set(detailed.holidays);
+  const start = new Date((detailed.logStartDate || detailed.startDate) + "T00:00:00");
+  const end = new Date(todayISO() + "T00:00:00");
+  const daily = new Map<string, AttendanceCounts>();
+  if (!isNaN(start.getTime()) && end >= start) {
+    const cur = new Date(start);
+    while (cur <= end) {
+      const dayKey = DOW_TO_DAY[cur.getDay()];
+      const iso = isoLocal(cur);
+      if (dayKey && !holidays.has(iso)) {
+        const row = detailed.timetable[dayKey];
+        for (let idx = 0; idx < row.length; idx++) {
+          const subject = row[idx]?.trim();
+          if (!subject) continue;
+          const status = detailed.states[`${iso}__${idx}`] ?? "attended";
+          if (status === "cancelled") continue;
+          const counts = daily.get(subject) ?? { held: 0, attended: 0 };
+          counts.held += 1;
+          if (status === "attended") counts.attended += 1;
+          daily.set(subject, counts);
+        }
+      }
+      cur.setDate(cur.getDate() + 1);
+    }
+  }
+  const names = new Set<string>([...Object.keys(detailed.baseline.subjects), ...daily.keys()]);
+  return Array.from(names).sort().map((subject) => {
+    const base = detailed.baseline.subjects[subject] ?? { held: 0, attended: 0 };
+    const combined = mergeCounts(base, daily.get(subject) ?? { held: 0, attended: 0 });
+    return { subject, baseline: base, daily: daily.get(subject) ?? { held: 0, attended: 0 }, ...combined, pct: pctFor(combined.attended, combined.held) };
+  });
+}
+
 function computeTrend(detailed: DetailedData, days = 30) {
   const holidays = new Set(detailed.holidays);
-  const start = new Date(detailed.startDate + "T00:00:00");
+  const start = new Date((detailed.logStartDate || detailed.startDate) + "T00:00:00");
   const today = new Date(todayISO() + "T00:00:00");
   if (isNaN(start.getTime()) || today < start) return [] as { iso: string; label: string; pct: number; dailyPct: number | null }[];
   const slots = activeSlotsByDay(detailed.timetable);
   const states = detailed.states;
   const points: { iso: string; label: string; pct: number; dailyPct: number | null }[] = [];
-  let cumAtt = 0, cumTot = 0;
+  let cumAtt = detailed.baseline.overall.attended, cumTot = detailed.baseline.overall.held;
   const cur = new Date(start);
   while (cur <= today) {
     const dayKey = DOW_TO_DAY[cur.getDay()];
@@ -255,7 +339,7 @@ function bunkCoinsFor(attended: number, total: number) {
 }
 
 function computeStreak(detailed: DetailedData) {
-  const start = new Date(detailed.startDate + "T00:00:00");
+  const start = new Date((detailed.logStartDate || detailed.startDate) + "T00:00:00");
   const cur = new Date(todayISO() + "T00:00:00");
   if (isNaN(start.getTime()) || cur < start) return 0;
   const holidays = new Set(detailed.holidays);
@@ -325,10 +409,10 @@ function buildRoadmap(detailed: DetailedData, attended: number, total: number) {
 }
 
 function computeWrapped(detailed: DetailedData) {
-  const start = new Date(detailed.startDate + "T00:00:00");
+  const start = new Date((detailed.logStartDate || detailed.startDate) + "T00:00:00");
   const end = new Date(todayISO() + "T00:00:00");
   const skippedByDay: Record<string, number> = {};
-  let total = 0, attended = 0, closest = 100, closestLabel = "No close calls yet";
+  let total = detailed.baseline.overall.held, attended = detailed.baseline.overall.attended, closest = 100, closestLabel = "No close calls yet";
   if (isNaN(start.getTime()) || end < start) return { mostSkipped: "—", closestCall: closestLabel, hours: 0 };
   const holidays = new Set(detailed.holidays);
   const slots = activeSlotsByDay(detailed.timetable);
@@ -369,17 +453,18 @@ function AttendancePage() {
   const [customPresets, setCustomPresets] = useState<PresetTimetable[]>([]);
   const skipNextSaveRef = useRef(true);
 
-  // ---- Undo stack (last 25 snapshots) ----
-  const undoStackRef = useRef<{ state: AppState; label: string }[]>([]);
+  // ---- Persistent undo/redo (last 25 restorable snapshots) ----
   const [toast, setToast] = useState<{ label: string; id: number } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const captureUndo = useCallback((label: string) => {
-    setState((prev) => {
-      undoStackRef.current.push({ state: prev, label });
-      if (undoStackRef.current.length > 25) undoStackRef.current.shift();
-      return prev;
-    });
+    setState((current) => ({
+      ...current,
+      dailyHistory: {
+        past: [...current.dailyHistory.past, snapshotOf(current)].slice(-25),
+        future: [],
+      },
+    }));
     const id = Date.now();
     setToast({ label, id });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -387,9 +472,32 @@ function AttendancePage() {
   }, []);
 
   const performUndo = useCallback(() => {
-    const entry = undoStackRef.current.pop();
-    if (!entry) return;
-    setState(entry.state);
+    setState((current) => {
+      const previous = current.dailyHistory.past[current.dailyHistory.past.length - 1];
+      if (!previous) return current;
+      return {
+        ...previous,
+        dailyHistory: {
+          past: current.dailyHistory.past.slice(0, -1),
+          future: [snapshotOf(current), ...current.dailyHistory.future].slice(0, 25),
+        },
+      };
+    });
+    setToast(null);
+  }, []);
+
+  const performRedo = useCallback(() => {
+    setState((current) => {
+      const next = current.dailyHistory.future[0];
+      if (!next) return current;
+      return {
+        ...next,
+        dailyHistory: {
+          past: [...current.dailyHistory.past, snapshotOf(current)].slice(-25),
+          future: current.dailyHistory.future.slice(1),
+        },
+      };
+    });
     setToast(null);
   }, []);
 
@@ -401,12 +509,7 @@ function AttendancePage() {
       // 1. Paint from IndexedDB immediately (fastest cache).
       const cached = await loadCached<AppState>(user?.id);
       if (!cancelled && cached) {
-        setState({
-          mode: cached.mode ?? "detailed",
-          quick: cached.quick ?? { total: 0, attended: 0 },
-          detailed: normalizeDetailed(cached.detailed),
-          social: normalizeSocial(cached.social),
-        });
+        setState(normalizeAppState(cached));
         setCustomPresets(loadCustomPresets());
         skipNextSaveRef.current = true;
         setHydrated(true);
@@ -426,12 +529,7 @@ function AttendancePage() {
         if (cancelled) return;
         if (!error && data && (data as any).data && Object.keys((data as any).data).length) {
           const s = (data as any).data as AppState;
-          const remote: AppState = {
-            mode: s.mode ?? "detailed",
-            quick: s.quick ?? { total: 0, attended: 0 },
-            detailed: normalizeDetailed(s.detailed),
-            social: normalizeSocial(s.social),
-          };
+          const remote = normalizeAppState(s);
           if (JSON.stringify(remote) !== JSON.stringify(cached)) {
             setState(remote);
             saveCached(user.id, remote);
@@ -532,13 +630,7 @@ function AttendancePage() {
       try {
         const parsed = JSON.parse(String(reader.result));
         if (parsed.state) {
-          const s = parsed.state as AppState;
-          setState({
-            mode: s.mode ?? "detailed",
-            quick: s.quick ?? { total: 0, attended: 0 },
-            detailed: normalizeDetailed(s.detailed),
-            social: normalizeSocial(s.social),
-          });
+          setState(normalizeAppState(parsed.state));
         }
         if (Array.isArray(parsed.customPresets)) {
           setCustomPresets(parsed.customPresets);
@@ -887,6 +979,10 @@ function AttendancePage() {
               onSaveCustomPreset={saveCurrentAsPreset}
               onDeleteCustomPreset={deleteCustomPreset}
               captureUndo={captureUndo}
+              canUndo={state.dailyHistory.past.length > 0}
+              canRedo={state.dailyHistory.future.length > 0}
+              onUndo={performUndo}
+              onRedo={performRedo}
               tab={detailedTab}
               onTabChange={setDetailedTab}
             />
@@ -2126,6 +2222,7 @@ function BunkSimulator({ detailed, attended, total }: { detailed: DetailedData; 
 function DetailedTracker({
   detailed, setDetailed, applyPresetById, allPresets, customPresets,
   onSaveCustomPreset, onDeleteCustomPreset, captureUndo,
+  canUndo, canRedo, onUndo, onRedo,
   tab: tabProp, onTabChange,
 }: {
   detailed: DetailedData;
@@ -2136,6 +2233,10 @@ function DetailedTracker({
   onSaveCustomPreset: (label: string) => void;
   onDeleteCustomPreset: (id: string) => void;
   captureUndo: (label: string) => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
   tab?: "setup" | "log" | "bulk";
   onTabChange?: (t: "setup" | "log" | "bulk") => void;
 }) {
@@ -2178,7 +2279,8 @@ function DetailedTracker({
           onGoToLog={() => setTab("log")}
         />
       ) : tab === "log" ? (
-        <LogPanel detailed={detailed} setDetailed={setDetailed} captureUndo={captureUndo} />
+        <LogPanel detailed={detailed} setDetailed={setDetailed} captureUndo={captureUndo}
+          canUndo={canUndo} canRedo={canRedo} onUndo={onUndo} onRedo={onRedo} />
       ) : (
         <BulkEditPanel detailed={detailed} setDetailed={setDetailed} captureUndo={captureUndo} />
       )}
@@ -2291,7 +2393,11 @@ function SetupPanel({
         <label className="block">
           <span className="text-[10px] uppercase tracking-[0.25em] text-muted-foreground">Class Start Date</span>
           <input type="date" value={detailed.startDate} max={todayISO()}
-            onChange={(e) => setDetailed((d) => ({ ...d, startDate: e.target.value }))}
+            onChange={(e) => setDetailed((d) => ({
+              ...d,
+              startDate: e.target.value,
+              logStartDate: d.logStartDate === d.startDate ? e.target.value : d.logStartDate,
+            }))}
             className="mt-2 w-full rounded-xl border border-border bg-input px-4 py-3 text-foreground outline-none focus:border-primary focus:ring-2 focus:ring-primary/40" />
         </label>
         <div className="flex items-end justify-end gap-2">
@@ -2390,17 +2496,29 @@ function RowFragment({ day, row, onChange }: { day: DayKey; row: string[]; onCha
    Daily Log
    ============================================================ */
 function LogPanel({
-  detailed, setDetailed, captureUndo,
+  detailed, setDetailed, captureUndo, canUndo, canRedo, onUndo, onRedo,
 }: {
   detailed: DetailedData;
   setDetailed: (u: DetailedData | ((d: DetailedData) => DetailedData)) => void;
   captureUndo: (label: string) => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
 }) {
   const holidaySet = useMemo(() => new Set(detailed.holidays), [detailed.holidays]);
+  const [baselineOpen, setBaselineOpen] = useState(false);
+  const [resetOpen, setResetOpen] = useState(false);
+  const subjectTotals = useMemo(() => computeSubjectTotals(detailed), [detailed]);
+  const dailyTotals = useMemo(() => computeDailyTotals(detailed), [detailed]);
+  const configuredSubjects = useMemo(() => Array.from(new Set(
+    DAYS.flatMap((day) => detailed.timetable[day].map((subject) => subject.trim())).filter(Boolean),
+  )).sort(), [detailed.timetable]);
+  const hasBaseline = detailed.baseline.overall.held > 0 || Object.keys(detailed.baseline.subjects).length > 0;
 
   const dates = useMemo(() => {
     const arr: { iso: string; day: DayKey; label: string }[] = [];
-    const start = new Date(detailed.startDate + "T00:00:00");
+    const start = new Date((detailed.logStartDate || detailed.startDate) + "T00:00:00");
     const end = new Date(todayISO() + "T00:00:00");
     if (isNaN(start.getTime()) || end < start) return arr;
     const cur = new Date(start);
@@ -2414,16 +2532,20 @@ function LogPanel({
       cur.setDate(cur.getDate() + 1);
     }
     return arr.reverse();
-  }, [detailed.startDate, detailed.timetable]);
+  }, [detailed.logStartDate, detailed.startDate, detailed.timetable]);
 
   // Perf: measure tap-to-render latency for attendance inputs. `mark(label)`
   // called from a handler is completed after the next paint (see src/lib/perf.ts).
   const perf = usePerfTracker([detailed]);
 
-  const setClassState = useCallback((iso: string, idx: number, st: "attended" | "missed" | "cancelled") => {
+  const setClassState = useCallback((iso: string, indices: number[], st: "attended" | "missed" | "cancelled") => {
     perf.mark(`class:${st}`);
     captureUndo(st === "cancelled" ? "Class cancelled" : st === "attended" ? "Marked attended" : "Marked absent");
-    setDetailed((d) => ({ ...d, states: { ...d.states, [`${iso}__${idx}`]: st } }));
+    setDetailed((d) => {
+      const states = { ...d.states };
+      for (const idx of indices) states[`${iso}__${idx}`] = st;
+      return { ...d, states };
+    });
   }, [setDetailed, captureUndo, perf]);
 
   const toggleHoliday = useCallback((iso: string) => {
@@ -2447,7 +2569,7 @@ function LogPanel({
       });
       return { ...d, states: next };
     });
-  }, [setDetailed, perf]);
+  }, [setDetailed, captureUndo, perf]);
 
   // Refs to each day card for the carousel jump-to
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -2461,39 +2583,130 @@ function LogPanel({
 
   const todayIsoStr = todayISO();
 
-  // Start Date fallback toolbar — always visible inside Daily Log
-  const StartDateToolbar = (
-    <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/70 bg-background/30 p-3">
-      <label className="flex min-w-0 items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.2em] text-muted-foreground">
-        <span>📅 Class Start Date</span>
-        <input
-          type="date"
-          value={detailed.startDate}
-          max={todayIsoStr}
-          onChange={(e) => setDetailed((d) => ({ ...d, startDate: e.target.value }))}
-          className="rounded-lg border border-border bg-input px-2.5 py-1.5 text-xs font-medium normal-case tracking-normal text-foreground outline-none focus:border-primary focus:ring-2 focus:ring-primary/40"
-        />
-      </label>
-      <span className="text-[10px] text-muted-foreground">
-        Forgot to set it earlier? Update anytime — the log rebuilds instantly.
-      </span>
+  const saveBaseline = useCallback((baseline: DetailedData["baseline"], logStartDate: string) => {
+    captureUndo(hasBaseline ? "Updated direct totals" : "Set late-start baseline");
+    setDetailed((d) => ({ ...d, baseline, logStartDate }));
+    setBaselineOpen(false);
+  }, [captureUndo, hasBaseline, setDetailed]);
+
+  const resetBaseline = useCallback(() => {
+    if (!window.confirm("Clear overall and subject baseline totals? Your daily class entries will stay intact. You can undo this.")) return;
+    captureUndo("Reset baseline totals");
+    setDetailed((d) => ({ ...d, baseline: emptyBaseline() }));
+    setResetOpen(false);
+  }, [captureUndo, setDetailed]);
+
+  const resetDailyEntries = useCallback(() => {
+    if (!window.confirm("Clear every daily class entry and holiday? Your baseline totals and timetable will stay intact. You can undo this.")) return;
+    captureUndo("Reset daily entries");
+    setDetailed((d) => ({ ...d, states: {}, holidays: [] }));
+    setResetOpen(false);
+  }, [captureUndo, setDetailed]);
+
+  const resetAllLogs = useCallback(() => {
+    if (!window.confirm("Reset all Daily Log data, including baselines, class entries, and holidays? Your timetable will stay intact. You can undo this.")) return;
+    captureUndo("Reset all Daily Log data");
+    setDetailed((d) => ({ ...d, baseline: emptyBaseline(), logStartDate: todayISO(), states: {}, holidays: [] }));
+    setResetOpen(false);
+  }, [captureUndo, setDetailed]);
+
+  const changeLogStartDate = useCallback((logStartDate: string) => {
+    if (!logStartDate) return;
+    captureUndo("Changed daily log start date");
+    setDetailed((d) => ({ ...d, logStartDate }));
+  }, [captureUndo, setDetailed]);
+
+  const baselineDialog = (
+    <BaselineDialog
+      open={baselineOpen}
+      baseline={detailed.baseline}
+      logStartDate={detailed.logStartDate}
+      subjectNames={configuredSubjects}
+      onClose={() => setBaselineOpen(false)}
+      onSave={saveBaseline}
+    />
+  );
+
+  const DailyLogToolbar = (
+    <div className="mb-4 space-y-3">
+      <div className="rounded-2xl border border-border/70 bg-background/30 p-3 sm:p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={() => setBaselineOpen(true)}
+              className="rounded-full px-3 py-2 text-xs font-bold text-primary-foreground transition hover:brightness-110"
+              style={{ background: "var(--gradient-primary)" }}>
+              {hasBaseline ? "Update Totals Directly" : "Set Past Baseline / Late Start"}
+            </button>
+            {hasBaseline && (
+              <button type="button" onClick={() => setBaselineOpen(true)} className="rounded-full border border-primary/40 bg-primary/10 px-3 py-2 text-xs font-semibold text-primary transition hover:bg-primary/20">
+                Late-Start Baseline
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button type="button" onClick={onUndo} disabled={!canUndo} title="Undo the latest Daily Log change"
+              className="rounded-full border border-border bg-card/50 px-3 py-1.5 text-xs font-semibold text-foreground transition hover:border-primary disabled:cursor-not-allowed disabled:opacity-35">↶ Undo</button>
+            <button type="button" onClick={onRedo} disabled={!canRedo} title="Redo the latest undone change"
+              className="rounded-full border border-border bg-card/50 px-3 py-1.5 text-xs font-semibold text-foreground transition hover:border-primary disabled:cursor-not-allowed disabled:opacity-35">↷ Redo</button>
+            <div className="relative">
+              <button type="button" onClick={() => setResetOpen((value) => !value)} className="rounded-full border border-border bg-card/50 px-3 py-1.5 text-xs font-semibold text-muted-foreground transition hover:border-destructive hover:text-destructive">Reset ▾</button>
+              {resetOpen && (
+                <div className="absolute right-0 top-full z-40 mt-2 w-64 rounded-2xl border border-border bg-popover p-1.5 shadow-2xl animate-toast-in">
+                  <button type="button" onClick={resetBaseline} className="w-full rounded-xl px-3 py-2 text-left text-xs text-foreground transition hover:bg-accent">Reset baseline / direct totals<span className="mt-0.5 block text-[10px] text-muted-foreground">Keep daily class entries</span></button>
+                  <button type="button" onClick={resetDailyEntries} className="w-full rounded-xl px-3 py-2 text-left text-xs text-foreground transition hover:bg-accent">Reset daily entries<span className="mt-0.5 block text-[10px] text-muted-foreground">Keep baseline totals and timetable</span></button>
+                  <button type="button" onClick={resetAllLogs} className="w-full rounded-xl px-3 py-2 text-left text-xs font-semibold text-destructive transition hover:bg-destructive/10">Reset all Daily Log data<span className="mt-0.5 block text-[10px] font-normal text-muted-foreground">Everything is recoverable with Undo</span></button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-border/50 pt-3">
+          <label className="flex min-w-0 flex-wrap items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">
+            <span>📅 Daily Log Start Date</span>
+            <input type="date" value={detailed.logStartDate} max={todayIsoStr} onChange={(event) => changeLogStartDate(event.target.value)}
+              className="rounded-lg border border-border bg-input px-2.5 py-1.5 text-xs font-medium normal-case tracking-normal text-foreground outline-none focus:border-primary focus:ring-2 focus:ring-primary/40" />
+          </label>
+          <span className="text-[10px] text-muted-foreground">Baseline {detailed.baseline.overall.attended}/{detailed.baseline.overall.held} + daily {dailyTotals.attended}/{dailyTotals.total} · saved automatically</span>
+        </div>
+      </div>
+
+      {subjectTotals.length > 0 && (
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+          {subjectTotals.map((subject) => {
+            const color = subject.pct >= 80 ? "var(--color-success)" : subject.pct >= 75 ? "var(--color-warning)" : "var(--color-danger)";
+            return (
+              <div key={subject.subject} className="rounded-xl border border-border/60 bg-card/35 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-xs font-semibold text-foreground" title={subject.subject}>{subject.subject}</span>
+                  <span className="text-xs font-bold" style={{ color }}>{subject.pct}%</span>
+                </div>
+                <div className="mt-1 text-[10px] text-muted-foreground">{subject.attended}/{subject.held} combined</div>
+                {subject.baseline.held > 0 && <div className="mt-0.5 text-[9px] text-muted-foreground">Baseline {subject.baseline.attended}/{subject.baseline.held} + daily {subject.daily.attended}/{subject.daily.held}</div>}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 
   if (dates.length === 0) {
     return (
       <div className="mt-5 animate-fade-in">
-        {StartDateToolbar}
+        {DailyLogToolbar}
         <div className="rounded-xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
-          Fill in subjects in the Setup tab (or load a section preset) to generate your daily log.
+          Fill in subjects in the Setup tab (or load a section preset) to generate your daily log. You can still save baseline totals now.
         </div>
+        {baselineDialog}
       </div>
     );
   }
 
   return (
     <div className="mt-5 animate-fade-in">
-      {StartDateToolbar}
+      {DailyLogToolbar}
+      {baselineDialog}
 
       {/* Day carousel — sticky so it stays visible while scrolling long logs */}
       <div className="sticky top-0 z-20 -mx-1 mb-3 flex gap-2 overflow-x-auto rounded-2xl border border-border/40 bg-background/70 px-2 py-2 backdrop-blur-md transition-colors duration-200"
@@ -2559,7 +2772,7 @@ type DayCardProps = {
   isHoliday: boolean;
   row: string[]; periods: string[];
   states: ClassState;
-  onSetState: (iso: string, idx: number, st: "attended" | "missed" | "cancelled") => void;
+  onSetState: (iso: string, indices: number[], st: "attended" | "missed" | "cancelled") => void;
   onToggleHoliday: (iso: string) => void;
   onMarkDay: (iso: string, day: DayKey, st: "attended" | "missed") => void;
 };
@@ -2652,7 +2865,7 @@ const DayCard = memo(function DayCard({
               const label = rangeLabel(g.startIdx, g.endIdx);
               const count = indices.length;
               const setAll = (next: "attended" | "missed" | "cancelled") => {
-                indices.forEach((i) => onSetState(iso, i, next));
+                onSetState(iso, indices, next);
               };
 
               if (st === "cancelled") {
@@ -2790,7 +3003,7 @@ const toLocalIso = (d: Date) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
 function HistoryView({ detailed }: { detailed: DetailedData }) {
-  const [from, setFrom] = useState<string>(detailed.startDate);
+  const [from, setFrom] = useState<string>(detailed.logStartDate || detailed.startDate);
   const [to, setTo] = useState<string>(todayISO());
   const [statusFilter, setStatusFilter] = useState<"all" | "attended" | "missed" | "cancelled" | "holiday">("all");
   const [subjectFilter, setSubjectFilter] = useState<string>("all");
@@ -2801,7 +3014,7 @@ function HistoryView({ detailed }: { detailed: DetailedData }) {
 
   const allEntries = useMemo<HistoryEntry[]>(() => {
     const arr: HistoryEntry[] = [];
-    const startISO = detailed.startDate;
+    const startISO = detailed.logStartDate || detailed.startDate;
     const endISO = todayISO();
     const s = new Date(startISO + "T00:00:00");
     const e = new Date(endISO + "T00:00:00");
@@ -3010,7 +3223,7 @@ function HistoryView({ detailed }: { detailed: DetailedData }) {
         <div className="mb-4 border-b border-border pb-3">
           <div className="text-lg font-bold text-foreground">AttendEdge · Attendance Report</div>
           <div className="text-xs text-muted-foreground">
-            {from || detailed.startDate} → {to || todayISO()}
+            {from || detailed.logStartDate || detailed.startDate} → {to || todayISO()}
             {subjectFilter !== "all" && ` · ${subjectFilter}`}
             {statusFilter !== "all" && ` · ${statusFilter}`}
           </div>
@@ -3289,7 +3502,7 @@ function BulkEditPanel({
         )}
       </div>
       <BulkGrid
-        startDate={detailed.startDate}
+        startDate={detailed.logStartDate || detailed.startDate}
         timetable={detailed.timetable}
         periods={detailed.periods}
         states={detailed.states}

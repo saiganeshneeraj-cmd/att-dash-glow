@@ -1,4 +1,5 @@
 // Attendance report generator — PDF + JPG with clean branded layout.
+import type { BaselineData } from "./attendance-baseline";
 
 type DayKey = "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat";
 const DOW_TO_DAY: Record<number, DayKey | undefined> = {
@@ -7,6 +8,8 @@ const DOW_TO_DAY: Record<number, DayKey | undefined> = {
 
 export interface DetailedLike {
   startDate: string;
+  logStartDate?: string;
+  baseline?: BaselineData;
   periods: string[];
   timetable: Record<DayKey, string[]>;
   states: Record<string, "attended" | "missed" | "cancelled">;
@@ -32,7 +35,7 @@ const todayISO = () => new Date().toISOString().slice(0, 10);
 
 function buildEntries(d: DetailedLike): Entry[] {
   const holidays = new Set(d.holidays);
-  const start = new Date(d.startDate + "T00:00:00");
+  const start = new Date((d.logStartDate || d.startDate) + "T00:00:00");
   const end = new Date(todayISO() + "T00:00:00");
   const out: Entry[] = [];
   if (isNaN(start.getTime()) || end < start) return out;
@@ -87,8 +90,14 @@ export function computeSummary(state: AppStateLike): ReportSummary {
     };
   }
   const entries = buildEntries(state.detailed);
-  let attended = 0, missed = 0, cancelled = 0, holiday = 0;
+  const baseline = state.detailed.baseline;
+  let attended = baseline?.overall.attended ?? 0;
+  let missed = (baseline?.overall.held ?? 0) - (baseline?.overall.attended ?? 0);
+  let cancelled = 0, holiday = 0;
   const map = new Map<string, { attended: number; missed: number; total: number }>();
+  for (const [subject, counts] of Object.entries(baseline?.subjects ?? {})) {
+    map.set(subject, { attended: counts.attended, missed: counts.held - counts.attended, total: counts.held });
+  }
   for (const e of entries) {
     if (e.status === "attended") attended++;
     else if (e.status === "missed") missed++;
@@ -112,7 +121,7 @@ export function computeSummary(state: AppStateLike): ReportSummary {
     target: total === 0 ? 0 : Math.max(0, Math.ceil(3 * total - 4 * attended)),
     safe: total === 0 ? 0 : Math.max(0, Math.floor((4 * attended - 3 * total) / 3)),
     perSubject, entries,
-    startDate: state.detailed.startDate,
+    startDate: state.detailed.logStartDate || state.detailed.startDate,
     endDate: todayISO(),
   };
 }
