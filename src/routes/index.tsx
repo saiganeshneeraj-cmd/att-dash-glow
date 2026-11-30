@@ -587,6 +587,14 @@ function AttendancePage() {
     setState((s) => applyPreset(s, p));
   }, [allPresets, captureUndo]);
 
+  const staleBuiltInPreset = useMemo(() => {
+    const p = PRESETS.find((x) => x.id === state.detailed.presetId);
+    if (!p) return null;
+    const tt = state.detailed.timetable as Record<string, string[]>;
+    const same = (Object.keys(p.rows) as (keyof typeof p.rows)[]).every((d) => JSON.stringify(tt[d] ?? []) === JSON.stringify(p.rows[d]));
+    return same ? null : p;
+  }, [state.detailed.presetId, state.detailed.timetable]);
+
   const saveCurrentAsPreset = useCallback((label: string) => {
     const d = state.detailed;
     const newPreset: PresetTimetable = {
@@ -917,6 +925,21 @@ function AttendancePage() {
           </div>
           <InsightsPanel status={status} target={target} safe={safe} total={total} streak={activeStreak} badge={badge} />
         </section>
+
+        {hydrated && staleBuiltInPreset && (
+          <section className="mt-5 animate-fade-in rounded-2xl border border-primary/40 bg-primary/10 p-4">
+            <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3">
+              <div className="min-w-0">
+                <div className="text-sm font-bold text-foreground">New timetable for {staleBuiltInPreset.label}</div>
+                <div className="text-xs text-muted-foreground">{staleBuiltInPreset.meta} — your saved classes are from the old timetable.</div>
+              </div>
+              <button onClick={() => applyPresetById(staleBuiltInPreset.id)}
+                className="shrink-0 rounded-xl px-4 py-2 text-xs font-bold text-primary-foreground" style={{ background: "var(--gradient-primary)" }}>
+                Update timetable
+              </button>
+            </div>
+          </section>
+        )}
 
         {/* Quick navigation buttons */}
         {hydrated && (
