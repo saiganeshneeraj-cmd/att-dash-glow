@@ -1,5 +1,9 @@
 # Current tasks
 
+- [x] Set the default Class Start Date to December 1, 2026, keeping manual choices.
+- [x] Remove effective-date text from all built-in section choices.
+- [x] Add a custom-section timetable editor, saved section choices, and verify persistence and switching.
+
 - [x] Remove rendered subject summary cards from Daily Log without changing calculations.
 - [x] Apply the requested default logging date to initial state and full reset choices, preserving manual dates.
 - [x] Remove H&M/HM from presets and saved timetable copies without shifting slots; verify desktop and phone.

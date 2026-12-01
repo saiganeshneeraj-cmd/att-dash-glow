@@ -14,6 +14,22 @@ export function cleanPresetTimetable(preset: PresetTimetable): PresetTimetable {
   return { ...preset, rows: cleanTimetable(preset.rows) };
 }
 
+export function buildCustomSection(preset: PresetTimetable): PresetTimetable {
+  if (!preset.label.trim()) throw new Error("Enter a section name.");
+  if (!preset.periods.length || preset.periods.some((period) => !period.trim())) throw new Error("Enter a time for every period.");
+  const rows = Object.fromEntries(Object.entries(preset.rows).map(([day, row]) => [day,
+    preset.periods.map((_, index) => row[index]?.trim() ?? ""),
+  ])) as PresetTimetable["rows"];
+  return cleanPresetTimetable({ ...preset, label: preset.label.trim(), periods: preset.periods.map((period) => period.trim()), rows });
+}
+
+export function saveCustomSection(list: PresetTimetable[], preset: PresetTimetable): PresetTimetable[] {
+  const clean = buildCustomSection(preset);
+  return list.some((item) => item.id === clean.id)
+    ? list.map((item) => item.id === clean.id ? clean : item)
+    : [...list, clean];
+}
+
 const AIML_PERIODS = [
   "09:00-09:45", "09:45-10:30", "10:30-11:15", "11:15-12:00",
   "01:30-02:15", "02:15-03:00", "03:00-03:45", "03:45-04:30",
@@ -27,7 +43,7 @@ export const PRESETS: PresetTimetable[] = [
   {
     id: "aiml-a-3-4",
     label: "3/4 AIML - Sec A",
-    meta: "2nd Sem · Room C-401 · w.e.f. 1-12-2026",
+    meta: "2nd Sem · Room C-401",
     periods: [...AIML_PERIODS],
     rows: {
       Mon: row(["DV", 2], ["OS", 2], ["BDA", 2], ["TPWI", 2]),
@@ -41,7 +57,7 @@ export const PRESETS: PresetTimetable[] = [
   {
     id: "aiml-b-3-4",
     label: "3/4 AIML - Sec B",
-    meta: "2nd Sem · Room C-402 · w.e.f. 1-12-2026",
+    meta: "2nd Sem · Room C-402",
     periods: [...AIML_PERIODS],
     rows: {
       Mon: row(["DV LAB", 4], ["DV", 2], ["TPWI", 2]),
@@ -55,7 +71,7 @@ export const PRESETS: PresetTimetable[] = [
   {
     id: "aiml-c-3-4",
     label: "3/4 AIML - Sec C",
-    meta: "2nd Sem · Room C-301 · w.e.f. 1-12-2026",
+    meta: "2nd Sem · Room C-301",
     periods: [...AIML_PERIODS],
     rows: {
       Mon: row(["SE", 2], ["DV", 2], ["BDA LAB", 4]),
@@ -69,7 +85,7 @@ export const PRESETS: PresetTimetable[] = [
   {
     id: "aiml-d-3-4",
     label: "3/4 AIML - Sec D",
-    meta: "2nd Sem · Room C-305 · w.e.f. 1-12-2026",
+    meta: "2nd Sem · Room C-305",
     periods: [...AIML_PERIODS],
     rows: {
       Mon: row(["RL", 2], ["DV", 2], ["OS", 2], ["", 2]),

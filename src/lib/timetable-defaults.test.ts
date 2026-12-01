@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_LOG_START_DATE, cleanTimetable, cleanTimetableSubject, logStartDateFor } from "./timetable-defaults";
-import { PRESETS, cleanPresetTimetable } from "./presets";
+import { PRESETS, cleanPresetTimetable, buildCustomSection, saveCustomSection } from "./presets";
 
 describe("Daily Log defaults and timetable cleanup", () => {
   it("defaults new, missing, and reset logging dates to December 1, 2026", () => {
@@ -13,6 +13,26 @@ describe("Daily Log defaults and timetable cleanup", () => {
   it("preserves manually chosen saved logging dates", () => {
     assert.equal(logStartDateFor("2026-06-15"), "2026-06-15");
     assert.equal(logStartDateFor("2026-12-02"), "2026-12-02");
+  });
+  it("uses December 1, 2026 for missing Class Start Dates while preserving manual dates", () => {
+    assert.equal(logStartDateFor(undefined), "2026-12-01");
+    assert.equal(logStartDateFor("2026-06-15"), "2026-06-15");
+  });
+  it("saves and updates independent custom department timetables without mutating other sections", () => {
+    const builtin = PRESETS[0];
+    if (!builtin) throw new Error("Missing AIML preset");
+    const custom = buildCustomSection({ ...builtin, id: "custom-cse", label: " CSE - Sec A ", periods: ["10:00-11:00", "11:00-12:00"], rows: { ...builtin.rows, Mon: [" DBMS ", "Networks"] } });
+    assert.equal(custom.label, "CSE - Sec A");
+    assert.deepEqual(custom.rows.Mon, ["DBMS", "Networks"]);
+    assert.ok(Object.values(custom.rows).every((row) => row.length === 2));
+    const list = saveCustomSection([], custom);
+    const updated = saveCustomSection(list, { ...custom, rows: { ...custom.rows, Mon: ["AI", "Networks"] } });
+    assert.equal(updated.length, 1);
+    assert.deepEqual(updated[0]?.rows.Mon, ["AI", "Networks"]);
+    assert.deepEqual(list[0]?.rows.Mon, ["DBMS", "Networks"]);
+    assert.deepEqual(builtin.rows.Mon, ["DV", "DV", "OS", "OS", "BDA", "BDA", "TPWI", "TPWI"]);
+    assert.throws(() => buildCustomSection({ ...custom, label: " " }));
+    assert.throws(() => buildCustomSection({ ...custom, periods: [] }));
   });
   it("clears H&M and HM variants without touching unrelated subjects", () => {
     for (const subject of ["H&M", "HM", " H & M ", "hm"]) assert.equal(cleanTimetableSubject(subject), "");

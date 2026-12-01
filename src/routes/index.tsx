@@ -3,7 +3,10 @@ import { useServerFn } from "@tanstack/react-start";
 import { useCallback, useEffect, useMemo, useRef, useState, memo } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth, signOut } from "@/hooks/use-auth";
-import { PRESETS, cleanPresetTimetable, type PresetTimetable } from "@/lib/presets";
+import { PRESETS, cleanPresetTimetable, saveCustomSection, type PresetTimetable } from "@/lib/presets";
+import { CustomSectionDialog } from "@/components/CustomSectionDialog";
+import { Button } from "@/components/ui/button";
+import { Plus, Save, Pencil, Trash2, RotateCcw } from "lucide-react";
 import { DEFAULT_LOG_START_DATE, logStartDateFor, cleanTimetableSubject, cleanTimetable } from "@/lib/timetable-defaults";
 import { downloadPdfReport, downloadImageReport, computeSummary, summaryToText } from "@/lib/report";
 import { loadCached, saveCached } from "@/lib/local-store";
@@ -117,7 +120,7 @@ const emptyTimetable = (nPeriods: number): Timetable => {
 };
 
 const defaultDetailed = (): DetailedData => ({
-  startDate: todayISO(),
+  startDate: DEFAULT_LOG_START_DATE,
   logStartDate: DEFAULT_LOG_START_DATE,
   baseline: emptyBaseline(),
   periods: [...DEFAULT_PERIODS],
@@ -155,7 +158,7 @@ function normalizeDetailed(raw: any): DetailedData {
     for (let i = 0; i < nP; i++) tt[day][i] = cleanTimetableSubject(row[i]);
   }
   return {
-    startDate: d.startDate || todayISO(),
+    startDate: logStartDateFor(d.startDate),
     logStartDate: logStartDateFor(d.logStartDate),
     baseline: normalizeBaseline(d.baseline),
     periods: d.periods?.length ? d.periods : [...DEFAULT_PERIODS],
@@ -637,23 +640,15 @@ function AttendancePage() {
     return same ? null : p;
   }, [state.detailed.presetId, state.detailed.timetable]);
 
-  const saveCurrentAsPreset = useCallback((label: string) => {
-    const d = state.detailed;
-    const newPreset: PresetTimetable = {
-      id: `custom-${Date.now()}`,
-      label: label.trim() || "My Section",
-      meta: "Custom preset",
-      periods: [...d.periods],
-      rows: {
-        Mon: [...d.timetable.Mon], Tue: [...d.timetable.Tue], Wed: [...d.timetable.Wed],
-        Thu: [...d.timetable.Thu], Fri: [...d.timetable.Fri], Sat: [...d.timetable.Sat],
-      },
-    };
-    const next = [...customPresets, newPreset];
-    setCustomPresets(next);
-    saveCustomPresets(next);
-    setState((s) => ({ ...s, detailed: { ...s.detailed, presetId: newPreset.id } }));
-  }, [state.detailed, customPresets]);
+  const saveCurrentAsPreset = useCallback((preset: PresetTimetable) => {
+    setCustomPresets((current) => {
+      const next = saveCustomSection(current, preset);
+      saveCustomPresets(next);
+      return next;
+    });
+    captureUndo(`Saved section: ${preset.label}`);
+    setState((current) => ({ ...applyPreset(current, preset), detailedUpdatedAt: Math.max(Date.now(), current.detailedUpdatedAt + 1) }));
+  }, [captureUndo]);
 
   const deleteCustomPreset = useCallback((id: string) => {
     const next = customPresets.filter((p) => p.id !== id);
@@ -2267,7 +2262,7 @@ function DetailedTracker({
   applyPresetById: (id: string) => void;
   allPresets: PresetTimetable[];
   customPresets: PresetTimetable[];
-  onSaveCustomPreset: (label: string) => void;
+  onSaveCustomPreset: (preset: PresetTimetable) => void;
   onDeleteCustomPreset: (id: string) => void;
   captureUndo: (label: string) => void;
   canUndo: boolean;
@@ -2337,50 +2332,48 @@ function DetailedTracker({
 
 /* ---------- Preset picker ---------- */
 function PresetPicker({
-  activeId, onPick, allPresets, customPresets, onSaveCurrent, onDelete,
+  activeId, onPick, allPresets, customPresets, currentPreset, onSaveCurrent, onDelete,
 }: {
   activeId?: string;
   onPick: (id: string) => void;
   allPresets: PresetTimetable[];
   customPresets: PresetTimetable[];
-  onSaveCurrent: (label: string) => void;
+  currentPreset: PresetTimetable;
+  onSaveCurrent: (preset: PresetTimetable) => void;
   onDelete: (id: string) => void;
 }) {
   const customIds = new Set(customPresets.map((p) => p.id));
+  const [draft, setDraft] = useState<PresetTimetable | null>(null);
   return (
-    <div className="mt-4 rounded-2xl border border-border/70 bg-background/30 p-3">
+    <div className="mt-4 border-t border-border/70 py-4">
+      {draft && <CustomSectionDialog initial={draft} onClose={() => setDraft(null)} onSave={(section) => { onSaveCurrent(section); setDraft(null); }} />}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-[10px] uppercase tracking-[0.25em] text-muted-foreground">Section presets</div>
-        <button
-          onClick={() => {
-            const name = window.prompt("Name this section (e.g. '3/4 CSE Sec B'):");
-            if (name && name.trim()) onSaveCurrent(name);
-          }}
-          className="rounded-full border border-primary/40 bg-primary/10 px-3 py-1 text-[10px] font-semibold uppercase tracking-widest text-primary transition hover:bg-primary/20">
-          + Save current
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="outline" onClick={() => setDraft({ ...currentPreset, id: `custom-${crypto.randomUUID()}`, label: "", meta: "", rows: emptyTimetable(currentPreset.periods.length) })}><Plus />Add custom section</Button>
+          <Button size="sm" variant="outline" onClick={() => setDraft(currentPreset)}><Save />Save current</Button>
+        </div>
       </div>
       <div className="mt-3 flex flex-wrap gap-2">
         {allPresets.map((p) => {
           const active = activeId === p.id;
           const isCustom = customIds.has(p.id);
           return (
-            <div key={p.id} className="relative">
-              <button onClick={() => onPick(p.id)}
-                className={`press-card group relative rounded-xl border px-3 py-2 pr-7 text-left text-xs font-semibold transition-all ${
-                  active ? "border-transparent text-primary-foreground" : "border-border bg-background/50 text-foreground hover:border-primary"
-                }`}
-                style={active ? { background: "var(--gradient-primary)", boxShadow: "0 0 24px -8px var(--neon-cyan)" } : undefined}>
+            <div key={p.id} className="flex min-w-0 max-w-full items-center gap-1">
+              <Button variant={active ? "default" : "outline"} onClick={() => onPick(p.id)}
+                className="h-auto min-w-0 whitespace-normal px-3 py-2 text-left text-xs font-semibold">
+                <span className="min-w-0 break-words">
                 <div>{p.label}</div>
                 {p.meta && <div className={`text-[10px] font-normal ${active ? "opacity-80" : "text-muted-foreground"}`}>{p.meta}</div>}
-              </button>
+                </span>
+              </Button>
               {isCustom && (
-                <button
+                <>
+                <Button variant="ghost" size="icon" aria-label={`Edit ${p.label}`} title="Edit custom section" onClick={() => setDraft(p)}><Pencil /></Button>
+                <Button variant="ghost" size="icon" aria-label={`Delete ${p.label}`} title="Delete custom section"
                   onClick={(e) => { e.stopPropagation(); if (window.confirm(`Delete preset "${p.label}"?`)) onDelete(p.id); }}
-                  title="Delete custom preset"
-                  className="absolute -right-1.5 -top-1.5 h-5 w-5 rounded-full border border-border bg-background text-[10px] text-muted-foreground hover:border-destructive hover:text-destructive">
-                  ✕
-                </button>
+                  className="text-muted-foreground hover:text-destructive"><Trash2 /></Button>
+                </>
               )}
             </div>
           );
@@ -2400,16 +2393,16 @@ function SetupPanel({
   applyPresetById: (id: string) => void;
   allPresets: PresetTimetable[];
   customPresets: PresetTimetable[];
-  onSaveCustomPreset: (label: string) => void;
+  onSaveCustomPreset: (preset: PresetTimetable) => void;
   onDeleteCustomPreset: (id: string) => void;
   onGoToLog: () => void;
 }) {
   const setCell = useCallback((day: DayKey, idx: number, val: string) => {
     setDetailed((d) => {
       const row = [...d.timetable[day]]; row[idx] = val;
-      return { ...d, timetable: { ...d.timetable, [day]: row }, presetId: undefined };
+      return { ...d, timetable: { ...d.timetable, [day]: row }, presetId: customPresets.some((preset) => preset.id === d.presetId) ? d.presetId : undefined };
     });
-  }, [setDetailed]);
+  }, [setDetailed, customPresets]);
   const setPeriodLabel = (idx: number, val: string) =>
     setDetailed((d) => { const p = [...d.periods]; p[idx] = val; return { ...d, periods: p }; });
   const addPeriod = () =>
@@ -2437,7 +2430,10 @@ function SetupPanel({
     <div className="mt-5 animate-fade-in">
       <div className="grid gap-4 sm:grid-cols-2">
         <label className="block">
-          <span className="text-[10px] uppercase tracking-[0.25em] text-muted-foreground">Class Start Date</span>
+          <span className="flex items-center justify-between gap-2">
+            <span className="text-[10px] uppercase tracking-[0.25em] text-muted-foreground">Class Start Date</span>
+            <Button type="button" variant="ghost" size="icon" aria-label="Use December 1, 2026" title="Use December 1, 2026" onClick={() => setDetailed((d) => ({ ...d, startDate: DEFAULT_LOG_START_DATE, logStartDate: d.logStartDate === d.startDate ? DEFAULT_LOG_START_DATE : d.logStartDate }))}><RotateCcw /></Button>
+          </span>
           <input type="date" value={detailed.startDate} max={todayISO()}
             onChange={(e) => setDetailed((d) => ({
               ...d,
@@ -2461,6 +2457,13 @@ function SetupPanel({
         onPick={applyPresetById}
         allPresets={allPresets}
         customPresets={customPresets}
+        currentPreset={{
+          id: customPresets.find((preset) => preset.id === detailed.presetId)?.id ?? `custom-${Date.now()}`,
+          label: customPresets.find((preset) => preset.id === detailed.presetId)?.label ?? "",
+          meta: customPresets.find((preset) => preset.id === detailed.presetId)?.meta ?? "",
+          periods: detailed.periods,
+          rows: detailed.timetable,
+        }}
         onSaveCurrent={onSaveCustomPreset}
         onDelete={onDeleteCustomPreset}
       />
