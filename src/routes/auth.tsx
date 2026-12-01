@@ -3,6 +3,13 @@ import { useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 
 export const Route = createFileRoute("/auth")({
+  head: () => ({ meta: [
+    { title: "AttendEdge — Sign In" },
+    { name: "description", content: "Sign in to AttendEdge to save your attendance and timetable across devices." },
+    { property: "og:title", content: "AttendEdge — Sign In" },
+    { property: "og:description", content: "Access your saved attendance and timetable with your AttendEdge account." },
+    { property: "og:type", content: "website" }, { name: "twitter:card", content: "summary" },
+  ] }),
   component: AuthPage,
 });
 

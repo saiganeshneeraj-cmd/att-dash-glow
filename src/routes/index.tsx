@@ -10,6 +10,8 @@ import { usePerfTracker, usePerfOverlay } from "@/lib/perf";
 import { BulkGrid, type BulkStatus } from "@/components/BulkGrid";
 import { BulkActionBar } from "@/components/BulkActionBar";
 import { BaselineDialog } from "@/components/BaselineDialog";
+import { QuickForm } from "@/components/QuickForm";
+import { normalizeQuickState, reconcileQuick, updateQuick, type QuickAction, type QuickData, type QuickState } from "@/lib/quick-attendance";
 import { emptyBaseline, mergeCounts, normalizeBaseline, type AttendanceCounts } from "@/lib/attendance-baseline";
 import {
   createAttendanceRoom, createMassBunkPoll, deleteAttendanceRoom, getRoomSnapshot, joinAttendanceRoom,
@@ -49,7 +51,6 @@ const DOW_TO_DAY: Record<number, DayKey | undefined> = { 1: "Mon", 2: "Tue", 3: 
 type Timetable = Record<DayKey, string[]>;
 type ClassState = Record<string, "attended" | "missed" | "cancelled">;
 
-interface QuickData { total: number; attended: number; }
 interface DetailedData {
   startDate: string;
   logStartDate: string;
@@ -63,7 +64,7 @@ interface DetailedData {
 interface SocialData { displayName: string; activeRoomId?: string; }
 interface DailySnapshot { mode: Mode; quick: QuickData; detailed: DetailedData; social: SocialData; }
 interface DailyHistory { past: DailySnapshot[]; future: DailySnapshot[]; }
-interface AppState extends DailySnapshot { dailyHistory: DailyHistory; }
+interface AppState extends DailySnapshot, QuickState { dailyHistory: DailyHistory; }
 
 type SafetyBadge = "Safe" | "On the Edge" | "In Danger";
 type RoomRow = { id: string; name: string; invite_code: string; owner_id: string; created_at: string };
@@ -128,6 +129,8 @@ const defaultState = (): AppState => ({
   detailed: defaultDetailed(),
   social: defaultSocial(),
   dailyHistory: { past: [], future: [] },
+  quickHistory: { past: [], future: [] },
+  quickUpdatedAt: 0,
 });
 
 function normalizeSocial(raw: any): SocialData {
@@ -178,7 +181,7 @@ function normalizeHistory(raw: any): DailyHistory {
 }
 
 function normalizeAppState(raw: any): AppState {
-  return { ...normalizeSnapshot(raw), dailyHistory: normalizeHistory(raw?.dailyHistory) };
+  return { ...normalizeSnapshot(raw), ...normalizeQuickState(raw), dailyHistory: normalizeHistory(raw?.dailyHistory) };
 }
 
 function loadLocal(): AppState | null {
@@ -449,6 +452,7 @@ function AttendancePage() {
   const { user, loading: authLoading } = useAuth();
   const [state, setState] = useState<AppState>(defaultState);
   const [hydrated, setHydrated] = useState(false);
+  const [syncReady, setSyncReady] = useState(false);
   const [syncStatus, setSyncStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [customPresets, setCustomPresets] = useState<PresetTimetable[]>([]);
   const skipNextSaveRef = useRef(true);
@@ -476,7 +480,9 @@ function AttendancePage() {
       const previous = current.dailyHistory.past[current.dailyHistory.past.length - 1];
       if (!previous) return current;
       return {
+        ...current,
         ...previous,
+        quick: current.quick,
         dailyHistory: {
           past: current.dailyHistory.past.slice(0, -1),
           future: [snapshotOf(current), ...current.dailyHistory.future].slice(0, 25),
@@ -491,7 +497,9 @@ function AttendancePage() {
       const next = current.dailyHistory.future[0];
       if (!next) return current;
       return {
+        ...current,
         ...next,
+        quick: current.quick,
         dailyHistory: {
           past: [...current.dailyHistory.past, snapshotOf(current)].slice(-25),
           future: current.dailyHistory.future.slice(1),
@@ -505,6 +513,7 @@ function AttendancePage() {
   useEffect(() => {
     if (authLoading) return;
     let cancelled = false;
+    setSyncReady(false);
     (async () => {
       // 1. Paint from IndexedDB immediately (fastest cache).
       const cached = await loadCached<AppState>(user?.id);
@@ -531,8 +540,11 @@ function AttendancePage() {
           const s = (data as any).data as AppState;
           const remote = normalizeAppState(s);
           if (JSON.stringify(remote) !== JSON.stringify(cached)) {
-            setState(remote);
-            saveCached(user.id, remote);
+            setState((current) => {
+              const reconciled = reconcileQuick(current, remote);
+              if (reconciled.quickUpdatedAt > remote.quickUpdatedAt) skipNextSaveRef.current = false;
+              return reconciled;
+            });
           }
         }
       }
@@ -541,9 +553,10 @@ function AttendancePage() {
         skipNextSaveRef.current = true;
         setHydrated(true);
       }
+      if (!cancelled) setSyncReady(true);
     })();
     return () => { cancelled = true; };
-  }, [user, authLoading]);
+  }, [user?.id, authLoading]);
 
   // Mirror every state change into localStorage + IndexedDB (fire-and-forget).
   useEffect(() => {
@@ -554,7 +567,7 @@ function AttendancePage() {
 
   // Debounced background sync to Supabase — never blocks the UI.
   useEffect(() => {
-    if (!hydrated || !user) return;
+    if (!hydrated || !syncReady || !user) return;
     if (skipNextSaveRef.current) { skipNextSaveRef.current = false; return; }
     setSyncStatus("saving");
     const t = setTimeout(async () => {
@@ -565,13 +578,14 @@ function AttendancePage() {
       if (!error) setTimeout(() => setSyncStatus("idle"), 1200);
     }, 700);
     return () => clearTimeout(t);
-  }, [state, hydrated, user]);
+  }, [state, hydrated, syncReady, user?.id]);
 
 
   const setMode = useCallback((m: Mode) => setState((s) => ({ ...s, mode: m })), []);
-  const setQuick = useCallback(
-    (updater: QuickData | ((q: QuickData) => QuickData)) =>
-      setState((s) => ({ ...s, quick: typeof updater === "function" ? (updater as any)(s.quick) : updater })), []);
+  const onQuickAction = useCallback((action: QuickAction) => {
+    skipNextSaveRef.current = false;
+    setState((current) => updateQuick(current, action));
+  }, []);
   const setDetailed = useCallback(
     (updater: DetailedData | ((d: DetailedData) => DetailedData)) =>
       setState((s) => ({ ...s, detailed: typeof updater === "function" ? (updater as any)(s.detailed) : updater })), []);
@@ -977,7 +991,7 @@ function AttendancePage() {
           {!hydrated ? (
             <ContentSkeleton />
           ) : mode === "quick" ? (
-            <QuickForm quick={quick} setQuick={setQuick} />
+            <QuickForm state={state} onAction={onQuickAction} />
           ) : mode === "history" ? (
             <HistoryView detailed={detailed} />
           ) : mode === "simulator" ? (
@@ -2005,36 +2019,6 @@ function WrappedCard({ wrapped, stats }: { wrapped: { mostSkipped: string; close
         <button onClick={share} className="mt-5 rounded-full px-4 py-2 text-xs font-black text-primary-foreground shadow-lg transition hover:opacity-90" style={{ background: "var(--gradient-primary)" }}>Share Wrapped</button>
       </div>
     </div>
-  );
-}
-
-/* ============================================================
-   Quick Form
-   ============================================================ */
-function QuickForm({ quick, setQuick }: { quick: QuickData; setQuick: (u: QuickData | ((q: QuickData) => QuickData)) => void }) {
-  return (
-    <div className="glass p-6 sm:p-8">
-      <h2 className="text-xl font-semibold">Quick Entry</h2>
-      <p className="mt-1 text-sm text-muted-foreground">Enter your current totals. The dashboard updates instantly.</p>
-      <div className="mt-6 grid gap-4 sm:grid-cols-2">
-        <NumberField label="Total Classes Held" value={quick.total}
-          onChange={(v) => setQuick((q) => ({ total: v, attended: Math.min(v, q.attended) }))} />
-        <NumberField label="Classes Attended" value={quick.attended} max={quick.total}
-          onChange={(v) => setQuick((q) => ({ ...q, attended: Math.min(q.total, Math.max(0, v)) }))} />
-      </div>
-    </div>
-  );
-}
-
-function NumberField({ label, value, onChange, max }: { label: string; value: number; onChange: (v: number) => void; max?: number }) {
-  return (
-    <label className="block">
-      <span className="text-[10px] uppercase tracking-[0.25em] text-muted-foreground">{label}</span>
-      <input type="number" min={0} max={max}
-        value={Number.isFinite(value) ? value : 0}
-        onChange={(e) => onChange(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
-        className="mt-2 w-full rounded-xl border border-border bg-input px-4 py-3 text-2xl font-semibold text-foreground outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/40" />
-    </label>
   );
 }
 

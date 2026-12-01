@@ -3,6 +3,13 @@ import { useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 
 export const Route = createFileRoute("/forgot-password")({
+  head: () => ({ meta: [
+    { title: "AttendEdge — Recover Your Account" },
+    { name: "description", content: "Request a secure password reset link for your AttendEdge account." },
+    { property: "og:title", content: "AttendEdge — Recover Your Account" },
+    { property: "og:description", content: "Recover access to your saved attendance and timetable." },
+    { property: "og:type", content: "website" }, { name: "twitter:card", content: "summary" },
+  ] }),
   component: ForgotPasswordPage,
 });
 
