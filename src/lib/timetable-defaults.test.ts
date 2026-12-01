@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULT_LOG_START_DATE, cleanTimetable, cleanTimetableSubject, logStartDateFor } from "./timetable-defaults";
+import { DEFAULT_LOG_START_DATE, CLASS_START_DATE_DEFAULT_VERSION, classStartDateFor, needsClassStartDateMigration, cleanTimetable, cleanTimetableSubject, logStartDateFor } from "./timetable-defaults";
 import { PRESETS, cleanPresetTimetable, buildCustomSection, saveCustomSection } from "./presets";
 
 describe("Daily Log defaults and timetable cleanup", () => {
@@ -15,8 +15,15 @@ describe("Daily Log defaults and timetable cleanup", () => {
     assert.equal(logStartDateFor("2026-12-02"), "2026-12-02");
   });
   it("uses December 1, 2026 for missing Class Start Dates while preserving manual dates", () => {
-    assert.equal(logStartDateFor(undefined), "2026-12-01");
-    assert.equal(logStartDateFor("2026-06-15"), "2026-06-15");
+    assert.equal(classStartDateFor(undefined, undefined), "2026-12-01");
+    assert.equal(classStartDateFor("2026-06-15", CLASS_START_DATE_DEFAULT_VERSION), "2026-06-15");
+  });
+  it("automatically replaces the legacy saved June 15 Class Start Date once", () => {
+    assert.equal(classStartDateFor("2026-06-15", undefined), "2026-12-01");
+    assert.equal(classStartDateFor("2026-06-15", 0), "2026-12-01");
+    assert.equal(needsClassStartDateMigration("2026-06-15", undefined), true);
+    assert.equal(needsClassStartDateMigration("2026-06-15", 1), false);
+    assert.equal(classStartDateFor("2026-07-10", undefined), "2026-07-10");
   });
   it("saves and updates independent custom department timetables without mutating other sections", () => {
     const builtin = PRESETS[0];

@@ -6,8 +6,8 @@ import { useAuth, signOut } from "@/hooks/use-auth";
 import { PRESETS, cleanPresetTimetable, saveCustomSection, type PresetTimetable } from "@/lib/presets";
 import { CustomSectionDialog } from "@/components/CustomSectionDialog";
 import { Button } from "@/components/ui/button";
-import { Plus, Save, Pencil, Trash2, RotateCcw } from "lucide-react";
-import { DEFAULT_LOG_START_DATE, logStartDateFor, cleanTimetableSubject, cleanTimetable } from "@/lib/timetable-defaults";
+import { Plus, Save, Pencil, Trash2 } from "lucide-react";
+import { DEFAULT_LOG_START_DATE, CLASS_START_DATE_DEFAULT_VERSION, classStartDateFor, needsClassStartDateMigration, logStartDateFor, cleanTimetableSubject, cleanTimetable } from "@/lib/timetable-defaults";
 import { downloadPdfReport, downloadImageReport, computeSummary, summaryToText } from "@/lib/report";
 import { loadCached, saveCached } from "@/lib/local-store";
 import { createStateSyncQueue } from "@/lib/state-sync";
@@ -61,6 +61,7 @@ type ClassState = Record<string, "attended" | "missed" | "cancelled">;
 
 interface DetailedData {
   startDate: string;
+  startDateDefaultVersion: number;
   logStartDate: string;
   baseline: ReturnType<typeof emptyBaseline>;
   periods: string[];
@@ -121,6 +122,7 @@ const emptyTimetable = (nPeriods: number): Timetable => {
 
 const defaultDetailed = (): DetailedData => ({
   startDate: DEFAULT_LOG_START_DATE,
+  startDateDefaultVersion: CLASS_START_DATE_DEFAULT_VERSION,
   logStartDate: DEFAULT_LOG_START_DATE,
   baseline: emptyBaseline(),
   periods: [...DEFAULT_PERIODS],
@@ -158,7 +160,8 @@ function normalizeDetailed(raw: any): DetailedData {
     for (let i = 0; i < nP; i++) tt[day][i] = cleanTimetableSubject(row[i]);
   }
   return {
-    startDate: logStartDateFor(d.startDate),
+    startDate: classStartDateFor(d.startDate, d.startDateDefaultVersion),
+    startDateDefaultVersion: CLASS_START_DATE_DEFAULT_VERSION,
     logStartDate: logStartDateFor(d.logStartDate),
     baseline: normalizeBaseline(d.baseline),
     periods: d.periods?.length ? d.periods : [...DEFAULT_PERIODS],
@@ -193,12 +196,14 @@ function normalizeAppState(raw: any): AppState {
   return { ...normalizeSnapshot(raw), ...normalizeQuickState(raw), dailyHistory: normalizeHistory(raw?.dailyHistory), detailedUpdatedAt: Number.isFinite(raw?.detailedUpdatedAt) ? Math.max(0, raw.detailedUpdatedAt) : 0 };
 }
 
-function loadLocal(): AppState | null {
+function loadLocal(onDateMigration: () => void): AppState | null {
   if (typeof window === "undefined") return null;
   try {
     const raw = window.localStorage.getItem(LS_KEY);
     if (!raw) return null;
-    return normalizeAppState(JSON.parse(raw));
+    const parsed = JSON.parse(raw);
+    if (needsClassStartDateMigration(parsed?.detailed?.startDate, parsed?.detailed?.startDateDefaultVersion)) onDateMigration();
+    return normalizeAppState(parsed);
   } catch { return null; }
 }
 
@@ -531,9 +536,11 @@ function AttendancePage() {
     let cancelled = false;
     setSyncReady(false);
     (async () => {
+      let migratedDate = false;
       // 1. Paint from IndexedDB immediately (fastest cache).
       const cached = await loadCached<AppState>(user?.id);
       if (!cancelled && cached) {
+        migratedDate = needsClassStartDateMigration(cached.detailed?.startDate, cached.detailed?.startDateDefaultVersion);
         setState(normalizeAppState(cached));
         setCustomPresets(loadCustomPresets());
         skipNextSaveRef.current = true;
@@ -541,7 +548,7 @@ function AttendancePage() {
       }
       // 2. Fall back to localStorage on a totally cold start.
       if (!cached) {
-        const local = loadLocal();
+        const local = loadLocal(() => { migratedDate = true; });
         if (!cancelled && local) setState(local);
       }
       // 3. If signed in, reconcile against Supabase in the background.
@@ -554,6 +561,7 @@ function AttendancePage() {
         if (cancelled) return;
         if (!error && data && (data as any).data && Object.keys((data as any).data).length) {
           const s = (data as any).data as AppState;
+          migratedDate ||= needsClassStartDateMigration(s.detailed?.startDate, s.detailed?.startDateDefaultVersion);
           const remote = normalizeAppState(s);
           if (JSON.stringify(remote) !== JSON.stringify(cached)) {
             setState((current) => {
@@ -569,7 +577,11 @@ function AttendancePage() {
         skipNextSaveRef.current = true;
         setHydrated(true);
       }
-      if (!cancelled) setSyncReady(true);
+      if (!cancelled) {
+        // Persist the migrated date only after reconciliation, never before the account read.
+        if (migratedDate) skipNextSaveRef.current = false;
+        setSyncReady(true);
+      }
     })();
     return () => { cancelled = true; };
   }, [user?.id, authLoading]);
@@ -2430,10 +2442,7 @@ function SetupPanel({
     <div className="mt-5 animate-fade-in">
       <div className="grid gap-4 sm:grid-cols-2">
         <label className="block">
-          <span className="flex items-center justify-between gap-2">
-            <span className="text-[10px] uppercase tracking-[0.25em] text-muted-foreground">Class Start Date</span>
-            <Button type="button" variant="ghost" size="icon" aria-label="Use December 1, 2026" title="Use December 1, 2026" onClick={() => setDetailed((d) => ({ ...d, startDate: DEFAULT_LOG_START_DATE, logStartDate: d.logStartDate === d.startDate ? DEFAULT_LOG_START_DATE : d.logStartDate }))}><RotateCcw /></Button>
-          </span>
+          <span className="text-[10px] uppercase tracking-[0.25em] text-muted-foreground">Class Start Date</span>
           <input type="date" value={detailed.startDate} max={todayISO()}
             onChange={(e) => setDetailed((d) => ({
               ...d,

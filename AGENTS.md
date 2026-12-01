@@ -15,4 +15,5 @@
 - Reconcile timetable data and its undo history by a persisted mutation timestamp, including resets and Undo/Redo; delayed account reads must not restore an old semester.
 - Serialize account writes through `src/lib/state-sync.ts` and skip superseded queued snapshots; an older in-flight write must finish before the latest reset is persisted.
 - Centralize default logging dates and timetable cleanup in `src/lib/timetable-defaults.ts`; normalize persisted, imported, and preset schedules to free slots without shifting period indices or replacing manual dates.
+- Version legacy Class Start Date migrations in detailed state and normalize every cache, import, account, and history path; sync migrated data after initial reconciliation so later manual dates remain authoritative.
 - Edit custom sections in an isolated dialog draft and upsert browser-saved presets by stable ID; only saving applies a timetable through the existing undo and timestamp path, so cancelled edits cannot alter attendance.
