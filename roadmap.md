@@ -1,5 +1,9 @@
 # Current tasks
 
+- [x] Remove rendered subject summary cards from Daily Log without changing calculations.
+- [x] Apply the requested default logging date to initial state and full reset choices, preserving manual dates.
+- [x] Remove H&M/HM from presets and saved timetable copies without shifting slots; verify desktop and phone.
+
 - [x] Add shared top Semester Controls to Quick and Timetable Setup / Daily Log.
 - [x] Add recoverable new-semester resets, timetable preservation choice, and stale-sync protection.
 - [x] Verify rendered controls, history persistence, and section isolation on desktop and phone.

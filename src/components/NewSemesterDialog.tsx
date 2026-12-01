@@ -1,14 +1,11 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
+import { DEFAULT_LOG_START_DATE } from "@/lib/timetable-defaults";
 
 export function NewSemesterDialog({ onClose, onReset }: { onClose: () => void; onReset: (keepGrid: boolean, startDate: string) => void }) {
   const [keepGrid, setKeepGrid] = useState(true);
-  const [startDate, setStartDate] = useState(() => {
-    const next = new Date();
-    next.setDate(next.getDate() + 1);
-    return next.toISOString().slice(0, 10);
-  });
+  const [startDate, setStartDate] = useState(DEFAULT_LOG_START_DATE);
   return <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
     <DialogContent overlayClassName="z-[130] bg-background/85" className="z-[140] max-h-[90dvh] w-[calc(100%-2rem)] overflow-y-auto rounded-lg">
       <DialogHeader>

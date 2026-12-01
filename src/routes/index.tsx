@@ -3,7 +3,8 @@ import { useServerFn } from "@tanstack/react-start";
 import { useCallback, useEffect, useMemo, useRef, useState, memo } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth, signOut } from "@/hooks/use-auth";
-import { PRESETS, type PresetTimetable } from "@/lib/presets";
+import { PRESETS, cleanPresetTimetable, type PresetTimetable } from "@/lib/presets";
+import { DEFAULT_LOG_START_DATE, logStartDateFor, cleanTimetableSubject, cleanTimetable } from "@/lib/timetable-defaults";
 import { downloadPdfReport, downloadImageReport, computeSummary, summaryToText } from "@/lib/report";
 import { loadCached, saveCached } from "@/lib/local-store";
 import { createStateSyncQueue } from "@/lib/state-sync";
@@ -117,7 +118,7 @@ const emptyTimetable = (nPeriods: number): Timetable => {
 
 const defaultDetailed = (): DetailedData => ({
   startDate: todayISO(),
-  logStartDate: todayISO(),
+  logStartDate: DEFAULT_LOG_START_DATE,
   baseline: emptyBaseline(),
   periods: [...DEFAULT_PERIODS],
   timetable: emptyTimetable(DEFAULT_PERIODS.length),
@@ -151,11 +152,11 @@ function normalizeDetailed(raw: any): DetailedData {
   const tt = emptyTimetable(nP);
   for (const day of DAYS) {
     const row = d.timetable?.[day] || [];
-    for (let i = 0; i < nP; i++) tt[day][i] = row[i] ?? "";
+    for (let i = 0; i < nP; i++) tt[day][i] = cleanTimetableSubject(row[i]);
   }
   return {
     startDate: d.startDate || todayISO(),
-    logStartDate: d.logStartDate || d.startDate || todayISO(),
+    logStartDate: logStartDateFor(d.logStartDate),
     baseline: normalizeBaseline(d.baseline),
     periods: d.periods?.length ? d.periods : [...DEFAULT_PERIODS],
     timetable: tt,
@@ -202,11 +203,13 @@ function loadCustomPresets(): PresetTimetable[] {
   if (typeof window === "undefined") return [];
   try {
     const raw = window.localStorage.getItem(LS_CUSTOM_PRESETS);
-    return raw ? (JSON.parse(raw) as PresetTimetable[]) : [];
+    const presets = raw ? (JSON.parse(raw) as PresetTimetable[]).map(cleanPresetTimetable) : [];
+    if (raw) saveCustomPresets(presets);
+    return presets;
   } catch { return []; }
 }
 function saveCustomPresets(list: PresetTimetable[]) {
-  try { window.localStorage.setItem(LS_CUSTOM_PRESETS, JSON.stringify(list)); } catch {}
+  try { window.localStorage.setItem(LS_CUSTOM_PRESETS, JSON.stringify(list.map(cleanPresetTimetable))); } catch {}
 }
 
 const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
@@ -215,8 +218,8 @@ const formatLongDate = (d: Date) => `${WEEKDAYS[d.getDay()]}, ${MONTHS[d.getMont
 const formatShortDate = (d: Date) => `${WEEKDAYS[d.getDay()].slice(0,3)}, ${MONTHS[d.getMonth()]} ${d.getDate()}`;
 
 export function applyPreset(state: AppState, preset: PresetTimetable): AppState {
-  const tt: Timetable = { Mon: [...preset.rows.Mon], Tue: [...preset.rows.Tue], Wed: [...preset.rows.Wed],
-    Thu: [...preset.rows.Thu], Fri: [...preset.rows.Fri], Sat: [...preset.rows.Sat] };
+  const tt: Timetable = cleanTimetable({ Mon: [...preset.rows.Mon], Tue: [...preset.rows.Tue], Wed: [...preset.rows.Wed],
+    Thu: [...preset.rows.Thu], Fri: [...preset.rows.Fri], Sat: [...preset.rows.Sat] });
   return {
     ...state,
     mode: "detailed",
@@ -680,8 +683,9 @@ function AttendancePage() {
           setState(normalizeAppState(parsed.state));
         }
         if (Array.isArray(parsed.customPresets)) {
-          setCustomPresets(parsed.customPresets);
-          saveCustomPresets(parsed.customPresets);
+          const presets = (parsed.customPresets as PresetTimetable[]).map(cleanPresetTimetable);
+          setCustomPresets(presets);
+          saveCustomPresets(presets);
         }
       } catch { alert("Invalid backup file."); }
     };
@@ -2547,7 +2551,6 @@ function LogPanel({
   const holidaySet = useMemo(() => new Set(detailed.holidays), [detailed.holidays]);
   const [baselineOpen, setBaselineOpen] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
-  const subjectTotals = useMemo(() => computeSubjectTotals(detailed), [detailed]);
   const dailyTotals = useMemo(() => computeDailyTotals(detailed), [detailed]);
   const configuredSubjects = useMemo(() => Array.from(new Set(
     DAYS.flatMap((day) => detailed.timetable[day].map((subject) => subject.trim())).filter(Boolean),
@@ -2644,7 +2647,7 @@ function LogPanel({
   const resetAllLogs = useCallback(() => {
     if (!window.confirm("Reset all Daily Log data, including baselines, class entries, and holidays? Your timetable will stay intact. You can undo this.")) return;
     captureUndo("Reset all Daily Log data");
-    setDetailed((d) => ({ ...d, baseline: emptyBaseline(), logStartDate: todayISO(), states: {}, holidays: [] }));
+    setDetailed((d) => ({ ...d, baseline: emptyBaseline(), logStartDate: DEFAULT_LOG_START_DATE, states: {}, holidays: [] }));
     setResetOpen(false);
   }, [captureUndo, setDetailed]);
 
@@ -2705,23 +2708,6 @@ function LogPanel({
         </div>
       </div>
 
-      {subjectTotals.length > 0 && (
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
-          {subjectTotals.map((subject) => {
-            const color = subject.pct >= 80 ? "var(--color-success)" : subject.pct >= 75 ? "var(--color-warning)" : "var(--color-danger)";
-            return (
-              <div key={subject.subject} className="rounded-xl border border-border/60 bg-card/35 p-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="truncate text-xs font-semibold text-foreground" title={subject.subject}>{subject.subject}</span>
-                  <span className="text-xs font-bold" style={{ color }}>{subject.pct}%</span>
-                </div>
-                <div className="mt-1 text-[10px] text-muted-foreground">{subject.attended}/{subject.held} combined</div>
-                {subject.baseline.held > 0 && <div className="mt-0.5 text-[9px] text-muted-foreground">Baseline {subject.baseline.attended}/{subject.baseline.held} + daily {subject.daily.attended}/{subject.daily.held}</div>}
-              </div>
-            );
-          })}
-        </div>
-      )}
     </div>
   );
 
