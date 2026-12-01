@@ -1,5 +1,6 @@
 # Current tasks
 
+- [x] Automatically migrate the legacy saved Class Start Date once; verify both browser caches and later manual date choices without requiring a reset click.
 - [x] Set the default Class Start Date to December 1, 2026, keeping manual choices.
 - [x] Remove effective-date text from all built-in section choices.
 - [x] Add a custom-section timetable editor, saved section choices, and verify persistence and switching.
