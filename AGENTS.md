@@ -11,3 +11,6 @@
 
 - Quick attendance actions use the pure reducer in `src/lib/quick-attendance.ts` with independent persisted history; atomic functional updates prevent stale consecutive additions and isolate timetable undo.
 - Reconcile Quick cache and account data by its mutation timestamp, and defer account writes until initial reconciliation completes; delayed reads must not overwrite newer Quick edits.
+- Render shared SemesterControls once at the top of each active tracker; new-semester resets replace the section's old history with one recovery snapshot and never mutate the other tracker.
+- Reconcile timetable data and its undo history by a persisted mutation timestamp, including resets and Undo/Redo; delayed account reads must not restore an old semester.
+- Serialize account writes through `src/lib/state-sync.ts` and skip superseded queued snapshots; an older in-flight write must finish before the latest reset is persisted.

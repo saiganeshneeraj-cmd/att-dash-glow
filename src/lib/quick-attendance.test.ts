@@ -3,6 +3,24 @@ import assert from "node:assert/strict";
 import { normalizeQuickState, reconcileQuick, updateQuick } from "./quick-attendance";
 
 describe("Quick attendance", () => {
+  it("starts a clean semester with one recovery snapshot and no old redo branch", () => {
+    let state = normalizeQuickState({ quick: { total: 40, attended: 30 } });
+    state = updateQuick(state, { type: "add", held: 4, attended: 3 });
+    state = updateQuick(state, { type: "add", held: 2, attended: 1 });
+    state = updateQuick(state, { type: "undo" });
+    const reset = updateQuick(state, { type: "semester-reset" });
+    assert.deepEqual(reset.quick, { total: 0, attended: 0 });
+    assert.deepEqual(reset.quickHistory, { past: [state.quick], future: [] });
+    const restored = updateQuick(reset, { type: "undo" });
+    assert.deepEqual(restored.quick, state.quick);
+    assert.deepEqual(updateQuick(restored, { type: "redo" }).quick, { total: 0, attended: 0 });
+  });
+  it("retires old history even if semester totals are already zero", () => {
+    const state = normalizeQuickState({ quick: { total: 0, attended: 0 }, quickHistory: { past: [{ total: 10, attended: 5 }], future: [{ total: 20, attended: 10 }] } });
+    const reset = updateQuick(state, { type: "semester-reset" });
+    assert.deepEqual(reset.quickHistory, { past: [{ total: 0, attended: 0 }], future: [] });
+    assert.ok(reset.quickUpdatedAt > state.quickUpdatedAt);
+  });
   it("adds every consecutive daily entry onto the latest totals", () => {
     let state = normalizeQuickState({ quick: { total: 40, attended: 30 } });
     for (let i = 0; i < 3; i++) state = updateQuick(state, { type: "add", held: 4, attended: 3 });
@@ -22,7 +40,7 @@ describe("Quick attendance", () => {
   });
   it("resets Quick only, clears redo, and allows undoing reset", () => {
     const state = { ...normalizeQuickState({ quick: { total: 40, attended: 30 } }), detailed: { unchanged: true } };
-    const reset = updateQuick(state, { type: "reset" });
+    const reset = updateQuick(state, { type: "semester-reset" });
     assert.deepEqual(reset.quick, { total: 0, attended: 0 });
     assert.equal(reset.quickHistory.future.length, 0);
     assert.equal(reset.detailed, state.detailed);

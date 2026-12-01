@@ -6,11 +6,15 @@ import { useAuth, signOut } from "@/hooks/use-auth";
 import { PRESETS, type PresetTimetable } from "@/lib/presets";
 import { downloadPdfReport, downloadImageReport, computeSummary, summaryToText } from "@/lib/report";
 import { loadCached, saveCached } from "@/lib/local-store";
+import { createStateSyncQueue } from "@/lib/state-sync";
 import { usePerfTracker, usePerfOverlay } from "@/lib/perf";
 import { BulkGrid, type BulkStatus } from "@/components/BulkGrid";
 import { BulkActionBar } from "@/components/BulkActionBar";
 import { BaselineDialog } from "@/components/BaselineDialog";
 import { QuickForm } from "@/components/QuickForm";
+import { SemesterControls } from "@/components/SemesterControls";
+import { NewSemesterDialog } from "@/components/NewSemesterDialog";
+import { reconcileSemester, semesterDetails, startNewSemester } from "@/lib/semester-controls";
 import { normalizeQuickState, reconcileQuick, updateQuick, type QuickAction, type QuickData, type QuickState } from "@/lib/quick-attendance";
 import { emptyBaseline, mergeCounts, normalizeBaseline, type AttendanceCounts } from "@/lib/attendance-baseline";
 import {
@@ -64,7 +68,7 @@ interface DetailedData {
 interface SocialData { displayName: string; activeRoomId?: string; }
 interface DailySnapshot { mode: Mode; quick: QuickData; detailed: DetailedData; social: SocialData; }
 interface DailyHistory { past: DailySnapshot[]; future: DailySnapshot[]; }
-interface AppState extends DailySnapshot, QuickState { dailyHistory: DailyHistory; }
+interface AppState extends DailySnapshot, QuickState { dailyHistory: DailyHistory; detailedUpdatedAt: number; }
 
 type SafetyBadge = "Safe" | "On the Edge" | "In Danger";
 type RoomRow = { id: string; name: string; invite_code: string; owner_id: string; created_at: string };
@@ -131,6 +135,7 @@ const defaultState = (): AppState => ({
   dailyHistory: { past: [], future: [] },
   quickHistory: { past: [], future: [] },
   quickUpdatedAt: 0,
+  detailedUpdatedAt: 0,
 });
 
 function normalizeSocial(raw: any): SocialData {
@@ -181,7 +186,7 @@ function normalizeHistory(raw: any): DailyHistory {
 }
 
 function normalizeAppState(raw: any): AppState {
-  return { ...normalizeSnapshot(raw), ...normalizeQuickState(raw), dailyHistory: normalizeHistory(raw?.dailyHistory) };
+  return { ...normalizeSnapshot(raw), ...normalizeQuickState(raw), dailyHistory: normalizeHistory(raw?.dailyHistory), detailedUpdatedAt: Number.isFinite(raw?.detailedUpdatedAt) ? Math.max(0, raw.detailedUpdatedAt) : 0 };
 }
 
 function loadLocal(): AppState | null {
@@ -456,6 +461,7 @@ function AttendancePage() {
   const [syncStatus, setSyncStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [customPresets, setCustomPresets] = useState<PresetTimetable[]>([]);
   const skipNextSaveRef = useRef(true);
+  const [stateSyncQueue] = useState(createStateSyncQueue);
 
   // ---- Persistent undo/redo (last 25 restorable snapshots) ----
   const [toast, setToast] = useState<{ label: string; id: number } | null>(null);
@@ -476,6 +482,7 @@ function AttendancePage() {
   }, []);
 
   const performUndo = useCallback(() => {
+    skipNextSaveRef.current = false;
     setState((current) => {
       const previous = current.dailyHistory.past[current.dailyHistory.past.length - 1];
       if (!previous) return current;
@@ -483,6 +490,7 @@ function AttendancePage() {
         ...current,
         ...previous,
         quick: current.quick,
+        detailedUpdatedAt: Math.max(Date.now(), current.detailedUpdatedAt + 1),
         dailyHistory: {
           past: current.dailyHistory.past.slice(0, -1),
           future: [snapshotOf(current), ...current.dailyHistory.future].slice(0, 25),
@@ -493,6 +501,7 @@ function AttendancePage() {
   }, []);
 
   const performRedo = useCallback(() => {
+    skipNextSaveRef.current = false;
     setState((current) => {
       const next = current.dailyHistory.future[0];
       if (!next) return current;
@@ -500,6 +509,7 @@ function AttendancePage() {
         ...current,
         ...next,
         quick: current.quick,
+        detailedUpdatedAt: Math.max(Date.now(), current.detailedUpdatedAt + 1),
         dailyHistory: {
           past: [...current.dailyHistory.past, snapshotOf(current)].slice(-25),
           future: current.dailyHistory.future.slice(1),
@@ -541,8 +551,8 @@ function AttendancePage() {
           const remote = normalizeAppState(s);
           if (JSON.stringify(remote) !== JSON.stringify(cached)) {
             setState((current) => {
-              const reconciled = reconcileQuick(current, remote);
-              if (reconciled.quickUpdatedAt > remote.quickUpdatedAt) skipNextSaveRef.current = false;
+              const reconciled = reconcileSemester(current, reconcileQuick(current, remote));
+              if (reconciled.quickUpdatedAt > remote.quickUpdatedAt || reconciled.detailedUpdatedAt > remote.detailedUpdatedAt) skipNextSaveRef.current = false;
               return reconciled;
             });
           }
@@ -569,16 +579,20 @@ function AttendancePage() {
   useEffect(() => {
     if (!hydrated || !syncReady || !user) return;
     if (skipNextSaveRef.current) { skipNextSaveRef.current = false; return; }
+    const revision = stateSyncQueue.invalidate();
     setSyncStatus("saving");
-    const t = setTimeout(async () => {
-      const { error } = await supabase
-        .from("user_data" as any)
-        .upsert({ user_id: user.id, data: state as any }, { onConflict: "user_id" });
-      setSyncStatus(error ? "error" : "saved");
-      if (!error) setTimeout(() => setSyncStatus("idle"), 1200);
+    const t = setTimeout(() => {
+      void stateSyncQueue.enqueue(revision, async () => {
+        const { error } = await supabase
+          .from("user_data" as any)
+          .upsert({ user_id: user.id, data: state as any }, { onConflict: "user_id" });
+        if (!stateSyncQueue.isCurrent(revision)) return;
+        setSyncStatus(error ? "error" : "saved");
+        if (!error) setTimeout(() => { if (stateSyncQueue.isCurrent(revision)) setSyncStatus("idle"); }, 1200);
+      }).catch(() => { if (stateSyncQueue.isCurrent(revision)) setSyncStatus("error"); });
     }, 700);
-    return () => clearTimeout(t);
-  }, [state, hydrated, syncReady, user?.id]);
+    return () => { clearTimeout(t); stateSyncQueue.invalidate(); };
+  }, [state, hydrated, syncReady, user?.id, stateSyncQueue]);
 
 
   const setMode = useCallback((m: Mode) => setState((s) => ({ ...s, mode: m })), []);
@@ -587,8 +601,19 @@ function AttendancePage() {
     setState((current) => updateQuick(current, action));
   }, []);
   const setDetailed = useCallback(
-    (updater: DetailedData | ((d: DetailedData) => DetailedData)) =>
-      setState((s) => ({ ...s, detailed: typeof updater === "function" ? (updater as any)(s.detailed) : updater })), []);
+    (updater: DetailedData | ((d: DetailedData) => DetailedData)) => {
+      skipNextSaveRef.current = false;
+      setState((s) => ({ ...s, detailed: typeof updater === "function" ? updater(s.detailed) : updater, detailedUpdatedAt: Math.max(Date.now(), s.detailedUpdatedAt + 1) }));
+    }, []);
+  const resetTimetableSemester = useCallback((keepGrid: boolean, startDate: string) => {
+    skipNextSaveRef.current = false;
+    setState((current) => {
+      const fresh = { ...defaultDetailed(), startDate, logStartDate: startDate };
+      const detailed = semesterDetails(current.detailed, fresh, keepGrid);
+      return startNewSemester(current, detailed, snapshotOf(current));
+    });
+    setToast(null);
+  }, []);
   const setSocial = useCallback(
     (updater: SocialData | ((d: SocialData) => SocialData)) =>
       setState((s) => ({ ...s, social: typeof updater === "function" ? (updater as any)(s.social) : updater })), []);
@@ -598,7 +623,7 @@ function AttendancePage() {
     const p = allPresets.find((x) => x.id === id);
     if (!p) return;
     captureUndo(`Loaded preset: ${p.label}`);
-    setState((s) => applyPreset(s, p));
+    setState((s) => ({ ...applyPreset(s, p), detailedUpdatedAt: Math.max(Date.now(), s.detailedUpdatedAt + 1) }));
   }, [allPresets, captureUndo]);
 
   const staleBuiltInPreset = useMemo(() => {
@@ -1020,6 +1045,7 @@ function AttendancePage() {
               canRedo={state.dailyHistory.future.length > 0}
               onUndo={performUndo}
               onRedo={performRedo}
+              onNewSemester={resetTimetableSemester}
               tab={detailedTab}
               onTabChange={setDetailedTab}
             />
@@ -2229,7 +2255,7 @@ function BunkSimulator({ detailed, attended, total }: { detailed: DetailedData; 
 function DetailedTracker({
   detailed, setDetailed, applyPresetById, allPresets, customPresets,
   onSaveCustomPreset, onDeleteCustomPreset, captureUndo,
-  canUndo, canRedo, onUndo, onRedo,
+  canUndo, canRedo, onUndo, onRedo, onNewSemester,
   tab: tabProp, onTabChange,
 }: {
   detailed: DetailedData;
@@ -2244,15 +2270,25 @@ function DetailedTracker({
   canRedo: boolean;
   onUndo: () => void;
   onRedo: () => void;
+  onNewSemester: (keepGrid: boolean, startDate: string) => void;
   tab?: "setup" | "log" | "bulk";
   onTabChange?: (t: "setup" | "log" | "bulk") => void;
 }) {
   const [tabLocal, setTabLocal] = useState<"setup" | "log" | "bulk">("setup");
+  const [semesterDialogOpen, setSemesterDialogOpen] = useState(false);
+  const setSetupDetailed = useCallback((updater: DetailedData | ((d: DetailedData) => DetailedData)) => {
+    captureUndo("Edited timetable setup");
+    setDetailed(updater);
+  }, [captureUndo, setDetailed]);
   const tab = tabProp ?? tabLocal;
   const setTab = (t: "setup" | "log" | "bulk") => { setTabLocal(t); onTabChange?.(t); };
 
   return (
     <div className="glass-neon p-4 sm:p-6">
+      <SemesterControls section="Timetable" canUndo={canUndo} canRedo={canRedo} onUndo={onUndo} onRedo={onRedo} onReset={() => setSemesterDialogOpen(true)} />
+      {semesterDialogOpen && <NewSemesterDialog onClose={() => setSemesterDialogOpen(false)} onReset={(keepGrid, startDate) => {
+        onNewSemester(keepGrid, startDate); setSemesterDialogOpen(false);
+      }} />}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h2 className="text-xl font-semibold">Weekly Timetable</h2>
@@ -2277,7 +2313,7 @@ function DetailedTracker({
 
       {tab === "setup" ? (
         <SetupPanel
-          detailed={detailed} setDetailed={setDetailed}
+          detailed={detailed} setDetailed={setSetupDetailed}
           applyPresetById={applyPresetById}
           allPresets={allPresets}
           customPresets={customPresets}
@@ -2286,8 +2322,7 @@ function DetailedTracker({
           onGoToLog={() => setTab("log")}
         />
       ) : tab === "log" ? (
-        <LogPanel detailed={detailed} setDetailed={setDetailed} captureUndo={captureUndo}
-          canUndo={canUndo} canRedo={canRedo} onUndo={onUndo} onRedo={onRedo} />
+        <LogPanel detailed={detailed} setDetailed={setDetailed} captureUndo={captureUndo} />
       ) : (
         <BulkEditPanel detailed={detailed} setDetailed={setDetailed} captureUndo={captureUndo} />
       )}
@@ -2503,15 +2538,11 @@ function RowFragment({ day, row, onChange }: { day: DayKey; row: string[]; onCha
    Daily Log
    ============================================================ */
 function LogPanel({
-  detailed, setDetailed, captureUndo, canUndo, canRedo, onUndo, onRedo,
+  detailed, setDetailed, captureUndo,
 }: {
   detailed: DetailedData;
   setDetailed: (u: DetailedData | ((d: DetailedData) => DetailedData)) => void;
   captureUndo: (label: string) => void;
-  canUndo: boolean;
-  canRedo: boolean;
-  onUndo: () => void;
-  onRedo: () => void;
 }) {
   const holidaySet = useMemo(() => new Set(detailed.holidays), [detailed.holidays]);
   const [baselineOpen, setBaselineOpen] = useState(false);
@@ -2651,10 +2682,6 @@ function LogPanel({
             )}
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            <button type="button" onClick={onUndo} disabled={!canUndo} title="Undo the latest Daily Log change"
-              className="rounded-full border border-border bg-card/50 px-3 py-1.5 text-xs font-semibold text-foreground transition hover:border-primary disabled:cursor-not-allowed disabled:opacity-35">↶ Undo</button>
-            <button type="button" onClick={onRedo} disabled={!canRedo} title="Redo the latest undone change"
-              className="rounded-full border border-border bg-card/50 px-3 py-1.5 text-xs font-semibold text-foreground transition hover:border-primary disabled:cursor-not-allowed disabled:opacity-35">↷ Redo</button>
             <div className="relative">
               <button type="button" onClick={() => setResetOpen((value) => !value)} className="rounded-full border border-border bg-card/50 px-3 py-1.5 text-xs font-semibold text-muted-foreground transition hover:border-destructive hover:text-destructive">Reset ▾</button>
               {resetOpen && (

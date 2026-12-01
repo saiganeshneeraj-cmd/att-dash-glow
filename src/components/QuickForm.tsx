@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { Plus, RotateCcw, Undo2, Redo2 } from "lucide-react";
+import { Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { SemesterControls } from "@/components/SemesterControls";
 import type { QuickAction, QuickState } from "@/lib/quick-attendance";
 
 export function QuickForm({ state, onAction }: { state: QuickState; onAction: (action: QuickAction) => void }) {
@@ -11,17 +12,13 @@ export function QuickForm({ state, onAction }: { state: QuickState; onAction: (a
   const invalid = !Number.isInteger(held) || !Number.isInteger(attended) || held < 0 || attended < 0 || attended > held;
   return (
     <div className="glass p-6 sm:p-8">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-xl font-semibold">Quick Entry</h2>
-        <div className="flex gap-2">
-          <Button variant="outline" size="icon" title="Undo Quick change" aria-label="Undo Quick change" disabled={!state.quickHistory.past.length} onClick={() => onAction({ type: "undo" })}><Undo2 /></Button>
-          <Button variant="outline" size="icon" title="Redo Quick change" aria-label="Redo Quick change" disabled={!state.quickHistory.future.length} onClick={() => onAction({ type: "redo" })}><Redo2 /></Button>
-          <Button variant="outline" onClick={() => {
-            if (!window.confirm("Reset Quick totals to zero? You can undo this. Your timetable and daily log will not change.")) return;
-            onAction({ type: "reset" }); setHeldToday(""); setAttendedToday("");
-          }}><RotateCcw />Reset</Button>
-        </div>
-      </div>
+      <SemesterControls section="Quick" canUndo={state.quickHistory.past.length > 0} canRedo={state.quickHistory.future.length > 0}
+        onUndo={() => onAction({ type: "undo" })} onRedo={() => onAction({ type: "redo" })}
+        onReset={() => {
+          if (!window.confirm("Start a new Quick semester? Clear cumulative totals and previous Quick history. Undo can restore your pre-reset totals. Timetable and Daily Log will not change.")) return;
+          onAction({ type: "semester-reset" }); setHeldToday(""); setAttendedToday("");
+        }} />
+      <h2 className="text-xl font-semibold">Quick Entry</h2>
       <form className="mt-6" onSubmit={(event) => {
         event.preventDefault();
         if (invalid || held === 0) return;

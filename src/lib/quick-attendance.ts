@@ -4,7 +4,9 @@ export interface QuickState { quick: QuickData; quickHistory: QuickHistory; quic
 export type QuickAction =
   | { type: "add"; held: number; attended: number }
   | { type: "edit"; field: keyof QuickData; value: number }
-  | { type: "undo" | "redo" | "reset" };
+  | { type: "undo" }
+  | { type: "redo" }
+  | { type: "semester-reset" };
 
 const count = (value: number) => Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
 export function normalizeQuick(raw?: Partial<QuickData> | null): QuickData {
@@ -24,7 +26,10 @@ export function updateQuick<T extends QuickState>(state: T, action: QuickAction,
   const { quick, quickHistory: history } = state;
   let next: QuickData;
   let nextHistory: QuickHistory;
-  if (action.type === "undo") {
+  if (action.type === "semester-reset") {
+    next = { total: 0, attended: 0 };
+    nextHistory = { past: [quick], future: [] };
+  } else if (action.type === "undo") {
     const previous = history.past.at(-1);
     if (!previous) return state;
     next = previous;
@@ -38,10 +43,8 @@ export function updateQuick<T extends QuickState>(state: T, action: QuickAction,
     if (action.type === "add") {
       if (!Number.isInteger(action.held) || !Number.isInteger(action.attended) || action.held <= 0 || action.attended < 0 || action.attended > action.held) return state;
       next = { total: quick.total + action.held, attended: quick.attended + action.attended };
-    } else if (action.type === "edit") {
-      next = normalizeQuick({ ...quick, [action.field]: action.value });
     } else {
-      next = { total: 0, attended: 0 };
+      next = normalizeQuick({ ...quick, [action.field]: action.value });
     }
     if (next.total === quick.total && next.attended === quick.attended) return state;
     nextHistory = { past: [...history.past, quick].slice(-25), future: [] };
